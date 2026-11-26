@@ -6,6 +6,7 @@ from mlx_lm.kernels.common import row_threads, scalar
 
 __all__ = [
     "depth_attention",
+    "message_gate",
     "relative_attention",
 ]
 
@@ -319,4 +320,123 @@ def relative_attention(
         threadgroup=(_TG, 1, 1),
         output_shapes=[(B, L, Hq, D)],
         output_dtypes=[q.dtype],
+    )[0]
+
+
+# The rank-R controller states of a message gate. The RMS norm is a scale of
+# the dot product, so one pass over the row gives both.
+_MESSAGE_GATE_DOWN_SOURCE = """
+    uint tg = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    size_t row = tg / R;
+    size_t ho = row * D;
+    size_t mo = (row * MQ + M0) * D;
+    size_t wo = size_t(tg % R) * 2 * D;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int d = tid; d < D; d += TG) {
+        float h = hidden[ho + d];
+        float m = messages[mo + d];
+        acc[0] += h * h;
+        acc[1] += m * m;
+        acc[2] += h * float(down[wo + d]);
+        acc[3] += m * float(down[wo + D + d]);
+    }
+
+    threadgroup float buf[4][TG / 32];
+    for (int i = 0; i < 4; i++) {
+        float v = simd_sum(acc[i]);
+        if (lane == 0) {
+            buf[i][sg] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float t[4];
+        for (int i = 0; i < 4; i++) {
+            t[i] = 0.0f;
+            for (int s = 0; s < TG / 32; s++) {
+                t[i] += buf[i][s];
+            }
+        }
+        out[tg] = t[2] * metal::precise::rsqrt(t[0] / D + eps)
+            + t[3] * metal::precise::rsqrt(t[1] / D + eps);
+    }
+"""
+
+# The two gates of each value from the controller states, and the mix.
+_MESSAGE_GATE_UP_SOURCE = """
+    uint d = thread_position_in_grid.x;
+    size_t row = thread_position_in_grid.y;
+    if (d >= D) {
+        return;
+    }
+    float f = 0.0f;
+    float g = 0.0f;
+    for (int r = 0; r < R; r++) {
+        float s = states[row * R + r];
+        f += s * float(forget[d * R + r]);
+        g += s * float(gain[d * R + r]);
+    }
+    out[row * D + d] = (1.0f - metal::precise::tanh(f)) * hidden[row * D + d]
+        + metal::precise::tanh(g) * messages[(row * MQ + M0) * D + d];
+"""
+
+_message_gate_down_kernel = mx.fast.metal_kernel(
+    name="message_gate_down",
+    input_names=["hidden", "messages", "down", "eps"],
+    output_names=["out"],
+    source=_MESSAGE_GATE_DOWN_SOURCE,
+)
+
+_message_gate_up_kernel = mx.fast.metal_kernel(
+    name="message_gate_up",
+    input_names=["states", "hidden", "messages", "forget", "gain"],
+    output_names=["out"],
+    source=_MESSAGE_GATE_UP_SOURCE,
+)
+
+
+def message_gate(
+    hidden: mx.array,
+    messages: mx.array,
+    index: int,
+    down: mx.array,
+    forget: mx.array,
+    gain: mx.array,
+    *,
+    eps: float = 1e-6,
+) -> mx.array:
+    """hidden: (..., D). messages: (..., MQ, D), of which the gate reads
+    message index. down: (R, 2 * D). forget, gain: (D, R). Returns float32
+    (..., D)."""
+    R = down.shape[0]
+    D = hidden.shape[-1]
+    rows = hidden.size // D
+    TG = row_threads(D)
+    template = [
+        ("D", D),
+        ("R", R),
+        ("MQ", messages.shape[-2]),
+        ("M0", index),
+        ("TG", TG),
+    ]
+    states = _message_gate_down_kernel(
+        inputs=[hidden, messages, down, scalar(eps)],
+        template=template,
+        grid=(rows * R * TG, 1, 1),
+        threadgroup=(TG, 1, 1),
+        output_shapes=[(rows * R,)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return _message_gate_up_kernel(
+        inputs=[states, hidden, messages, forget, gain],
+        template=template,
+        grid=(D, rows, 1),
+        threadgroup=(min(D, 256), 1, 1),
+        output_shapes=[hidden.shape],
+        output_dtypes=[mx.float32],
     )[0]

@@ -9,8 +9,12 @@ import mlx.nn as nn
 from mlx_lm.kernels import sparse_mla
 from mlx_lm.kernels.expert_routing import expert_routing
 from mlx_lm.kernels.sparse_mla import sparse_mla_attention
-from mlx_lm.models.inkling2.kernels import depth_attention, relative_attention
-from mlx_lm.models.inkling2.layers import _attention_reference
+from mlx_lm.models.inkling2.kernels import (
+    depth_attention,
+    message_gate,
+    relative_attention,
+)
+from mlx_lm.models.inkling2.layers import MessageGate, _attention_reference
 from mlx_lm.models.muse_spark.kernels import (
     norm_add_norm,
     post_expert_norm_combine,
@@ -201,6 +205,30 @@ class TestKernels(unittest.TestCase):
             # Queries at negative positions are padding.
             ref = mx.where((q_pos >= 0)[..., None, None], ref, out)
             self._assert_close(out, ref, TOL[mx.bfloat16])
+
+    def test_message_gate(self):
+        mx.random.seed(5)
+        # Not a multiple of the threadgroup size.
+        D, R = 1000, 8
+        for dtype in (mx.float32, mx.bfloat16):
+            gate = MessageGate(D, R)
+            gate.set_dtype(dtype)
+            hidden = mx.random.normal((2, 3, D)) * mx.array([0.1, 1.0, 30.0])[:, None]
+            messages = 2 * mx.random.normal((2, 3, 4, D))
+            for index in (0, 3):
+                out = message_gate(
+                    hidden,
+                    messages,
+                    index,
+                    gate.down_proj.weight,
+                    gate.forget_gate_proj.weight,
+                    gate.message_gate_proj.weight,
+                )
+                # The module uses the plain operations on the CPU.
+                with mx.stream(mx.cpu):
+                    ref = gate(hidden, messages, index)
+                    mx.eval(ref)
+                self._assert_close(out, ref, TOL[dtype])
 
     def test_depth_attention(self):
         mx.random.seed(4)

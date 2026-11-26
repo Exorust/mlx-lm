@@ -12,7 +12,11 @@ from mlx_lm.kernels.expert_routing import expert_routing
 from mlx_lm.layers.moe import SwitchLinear, _gather_sort, _scatter_unsort
 from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
 from mlx_lm.models.inkling2.config import TextArgs
-from mlx_lm.models.inkling2.kernels import depth_attention, relative_attention
+from mlx_lm.models.inkling2.kernels import (
+    depth_attention,
+    message_gate,
+    relative_attention,
+)
 
 __all__ = [
     "Attention",
@@ -38,6 +42,8 @@ __all__ = [
 
 
 _ROUTER_SCORE_EPS = 1e-20
+# With more rows, the matmuls are faster than the message gate kernel.
+_MESSAGE_GATE_KERNEL_ROWS = 16
 
 
 def _use_kernels() -> bool:
@@ -569,16 +575,29 @@ class MessageGate(nn.Module):
         self.forget_gate_proj = nn.Linear(rank, dims, bias=False)
         self.message_gate_proj = nn.Linear(rank, dims, bias=False)
 
-    def __call__(self, hidden_states: mx.array, message: mx.array) -> mx.array:
+    def __call__(
+        self, hidden_states: mx.array, messages: mx.array, index: int
+    ) -> mx.array:
+        rows = hidden_states.size // hidden_states.shape[-1]
+        if rows <= _MESSAGE_GATE_KERNEL_ROWS and _use_kernels():
+            return message_gate(
+                hidden_states,
+                messages,
+                index,
+                self.down_proj.weight,
+                self.forget_gate_proj.weight,
+                self.message_gate_proj.weight,
+            )
+        message = messages[..., index, :]
         states = mx.concatenate(
             [unweighted_rms_norm(hidden_states), unweighted_rms_norm(message)],
             axis=-1,
         )
         states = self.down_proj(states.astype(self.down_proj.weight.dtype))
         states = states.astype(mx.float32)
-        forget_gate = mx.tanh(self.forget_gate_proj(states))
-        message_gate = mx.tanh(self.message_gate_proj(states))
-        return (1 - forget_gate) * hidden_states + message_gate * message
+        forget = mx.tanh(self.forget_gate_proj(states))
+        gain = mx.tanh(self.message_gate_proj(states))
+        return (1 - forget) * hidden_states + gain * message
 
 
 class MessageInput(nn.Module):
@@ -615,9 +634,9 @@ class DecoderLayer(nn.Module):
     def _mix_messages(self, states: tuple, messages: mx.array) -> tuple:
         q_states, k_states, v_states = states
         return (
-            self.q_message_gate(q_states, messages[..., 0, :]),
-            self.k_message_gate(k_states, messages[..., 1, :]),
-            self.v_message_gate(v_states, messages[..., 2, :]),
+            self.q_message_gate(q_states, messages, 0),
+            self.k_message_gate(k_states, messages, 1),
+            self.v_message_gate(v_states, messages, 2),
         )
 
     def __call__(
@@ -658,7 +677,7 @@ class DecoderLayer(nn.Module):
         normed_states = unweighted_rms_norm(hidden_states)
         hidden_states = self.mlp_input(block_states, normed_states)[..., 0, :]
         if messages is not None:
-            hidden_states = self.mlp_message_gate(hidden_states, messages[..., 3, :])
+            hidden_states = self.mlp_message_gate(hidden_states, messages, 3)
         hidden_states = self.mlp(
             self.post_attention_layernorm(hidden_states).astype(dtype)
         )
